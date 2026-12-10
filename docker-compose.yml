@@ -1,0 +1,417 @@
+# ==========================================================================
+# SecureShop - despliegue completo en un solo docker-compose
+#
+#   docker compose up --build -d                      (levantar)
+#   docker compose --profile pruebas run --rm pruebas (pruebas de seguridad)
+#   Entrada única: https://localhost:8443  (API Gateway)
+#
+# NO hay secretos en el repositorio ni archivo .env obligatorio:
+# security-init genera contraseñas, tokens y certificados aleatorios la
+# primera vez, dentro de volúmenes Docker, y entrega a cada componente
+# SOLO lo que necesita (mínimo privilegio).
+#
+# Orden de arranque:
+#   security-init (secretos + CA local + certificados)
+#     └-> users-db, products-db, orders-db           (PostgreSQL solo con TLS)
+#   users-db    -> users-seed    ─┐  (cuentas propietarias: esquema + datos)
+#   products-db -> products-init ─┴-> db-migrate (procedimientos + cuentas de ejecución)
+#                                       ├-> user-service ─┐ (cuentas de ejecución sin DDL)
+#                                       └-> product-service ┴-> order-service -> gateway
+#
+# Redes: solo el gateway publica puertos. Cada BD vive en su propia red
+# interna y SOLO su servicio propietario (y sus jobs) la alcanzan.
+# ==========================================================================
+
+name: secureshop
+
+x-users-env: &users-env
+  NODE_ENV: production
+  PORT: "3001"
+  CORS_ORIGINS: https://localhost:${GATEWAY_HTTPS_PORT:-8443}
+  TRUST_PROXY: uniquelocal
+  DB_HOST: users-db
+  DB_PORT: "5432"
+  DB_DATABASE: user_db
+  DB_SSL: "true"
+  DB_SSL_CA: /etc/secureshop/ca/ca.crt
+  NODE_EXTRA_CA_CERTS: /etc/secureshop/ca/ca.crt
+  RATE_LIMIT_TTL_MS: "60000"
+  RATE_LIMIT_MAX: "300"
+  RATE_LIMIT_BLOCK_MS: "60000"
+  JWT_EXPIRES_IN_SECONDS: "900"
+  JWT_ISSUER: user-service
+  JWT_AUDIENCE: secure-shop-api
+
+x-products-env: &products-env
+  DB_HOST: products-db
+  DB_PORT: "5432"
+  DB_NAME: product_db
+  DB_SSLMODE: verify-full
+  DB_SSLROOTCERT: /etc/secureshop/ca/ca.crt
+  TLS_CA_FILE: /etc/secureshop/ca/ca.crt
+  USER_SERVICE_URL: https://user-service:3001
+
+# PostgreSQL: solo TLS (pg_hba rechaza TCP sin cifrar)
+x-postgres-tls: &postgres-tls
+  - postgres
+  - -c
+  - ssl=on
+  - -c
+  - ssl_min_protocol_version=TLSv1.2
+  - -c
+  - ssl_cert_file=/etc/secureshop/tls/server.crt
+  - -c
+  - ssl_key_file=/etc/secureshop/tls/server.key
+  - -c
+  - hba_file=/etc/secureshop/pg_hba.conf
+
+x-hardening: &hardening
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+
+x-job: &job
+  restart: "no"
+  security_opt:
+    - no-new-privileges:true
+
+x-after-init: &after-init
+  security-init:
+    condition: service_completed_successfully
+
+# Envoltorio que carga los secretos del componente como variables de entorno
+x-load-secrets: &load-secrets ./infra/secrets/load-secrets.sh:/opt/secureshop/load-secrets.sh:ro
+
+services:
+
+  # ------------------------- Secretos + PKI local (job de un solo uso, sin red)
+  security-init:
+    <<: *job
+    build: ./infra/security-init
+    image: secureshop/security-init:local
+    network_mode: none
+    volumes:
+      - secrets_master:/out/secrets/master
+      - secrets_users_db:/out/secrets/users-db
+      - secrets_users_seed:/out/secrets/users-seed
+      - secrets_user_service:/out/secrets/user-service
+      - secrets_products_db:/out/secrets/products-db
+      - secrets_products_init:/out/secrets/products-init
+      - secrets_product_service:/out/secrets/product-service
+      - secrets_orders_db:/out/secrets/orders-db
+      - secrets_order_service:/out/secrets/order-service
+      - secrets_db_migrate:/out/secrets/db-migrate
+      - tls_issuer:/out/issuer
+      - tls_ca:/out/ca
+      - tls_gateway:/out/gateway
+      - tls_user_service:/out/user-service
+      - tls_product_service:/out/product-service
+      - tls_order_service:/out/order-service
+      - tls_users_db:/out/users-db
+      - tls_products_db:/out/products-db
+      - tls_orders_db:/out/orders-db
+
+  # ------------------------------------------------------------------ BDs
+  users-db:
+    <<: *hardening
+    image: postgres:18-alpine
+    command: *postgres-tls
+    environment:
+      POSTGRES_DB: user_db
+      POSTGRES_USER: user_app
+      POSTGRES_PASSWORD_FILE: /run/secureshop/secrets/POSTGRES_PASSWORD
+    volumes:
+      - users_db_data:/var/lib/postgresql
+      - secrets_users_db:/run/secureshop/secrets:ro
+      - tls_users_db:/etc/secureshop/tls:ro
+      - ./infra/postgres/pg_hba.conf:/etc/secureshop/pg_hba.conf:ro
+    depends_on: *after-init
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [users-data]
+
+  products-db:
+    <<: *hardening
+    image: postgres:16-alpine
+    command: *postgres-tls
+    environment:
+      POSTGRES_DB: product_db
+      POSTGRES_USER: product_user
+      POSTGRES_PASSWORD_FILE: /run/secureshop/secrets/POSTGRES_PASSWORD
+    volumes:
+      - products_db_data:/var/lib/postgresql/data
+      - secrets_products_db:/run/secureshop/secrets:ro
+      - tls_products_db:/etc/secureshop/tls:ro
+      - ./infra/postgres/pg_hba.conf:/etc/secureshop/pg_hba.conf:ro
+    depends_on: *after-init
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [products-data]
+
+  orders-db:
+    <<: *hardening
+    image: postgres:16-alpine
+    command: *postgres-tls
+    environment:
+      POSTGRES_DB: order_db
+      POSTGRES_USER: orders_owner
+      POSTGRES_PASSWORD_FILE: /run/secureshop/secrets/POSTGRES_PASSWORD
+      ORDERS_APP_USER: orders_app
+    volumes:
+      - orders_db_data:/var/lib/postgresql/data
+      - ./db/orders-db:/docker-entrypoint-initdb.d:ro
+      - secrets_orders_db:/run/secureshop/secrets:ro
+      - tls_orders_db:/etc/secureshop/tls:ro
+      - ./infra/postgres/pg_hba.conf:/etc/secureshop/pg_hba.conf:ro
+    depends_on: *after-init
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [orders-data]
+
+  # ------------------------------------- Jobs de esquema/seed (cuenta propietaria)
+  users-seed:
+    <<: *job
+    build: ./user-service   # misma imagen que user-service (capas en caché)
+    command: ["sh", "/opt/secureshop/load-secrets.sh", "node", "dist/database/seed.js"]
+    environment:
+      <<: *users-env
+      DB_USERNAME: user_app
+      DB_SYNCHRONIZE: "true"
+    volumes:
+      - *load-secrets
+      - secrets_users_seed:/run/secureshop/secrets:ro
+      - tls_ca:/etc/secureshop/ca:ro
+    depends_on:
+      users-db:
+        condition: service_healthy
+    networks: [users-data]
+
+  products-init:
+    <<: *job
+    build: ./product-service
+    command: ["sh", "/opt/secureshop/load-secrets.sh", "python", "-c",
+              "from app.db.init_db import init_db; from app.db.seed import seed_database; init_db(); seed_database()"]
+    environment:
+      <<: *products-env
+      DB_USER: product_user
+    volumes:
+      - *load-secrets
+      - secrets_products_init:/run/secureshop/secrets:ro
+      - tls_ca:/etc/secureshop/ca:ro
+    depends_on:
+      products-db:
+        condition: service_healthy
+    networks: [products-data]
+
+  # --------------- Migración: procedimientos almacenados + cuentas de ejecución
+  db-migrate:
+    <<: *job
+    image: postgres:18-alpine
+    command: ["sh", "/opt/secureshop/load-secrets.sh", "sh", "/migrate/migrate.sh"]
+    environment:
+      PGSSLMODE: verify-full
+      PGSSLROOTCERT: /etc/secureshop/ca/ca.crt
+      USERS_DB_NAME: user_db
+      USERS_DB_OWNER: user_app
+      USERS_APP_USER: users_app
+      PRODUCTS_DB_NAME: product_db
+      PRODUCTS_DB_OWNER: product_user
+      PRODUCTS_APP_USER: products_app
+    volumes:
+      - *load-secrets
+      - secrets_db_migrate:/run/secureshop/secrets:ro
+      - ./db/db-migrate:/migrate:ro
+      - ./user-service/db:/migrations/users:ro
+      - ./product-service/db:/migrations/products:ro
+      - tls_ca:/etc/secureshop/ca:ro
+    depends_on:
+      users-seed:
+        condition: service_completed_successfully
+      products-init:
+        condition: service_completed_successfully
+    networks: [users-data, products-data]
+
+  # --------------------------------------------------------- User Service
+  user-service:
+    <<: *hardening
+    build: ./user-service
+    image: secureshop/user-service:local
+    command: ["sh", "/opt/secureshop/load-secrets.sh", "node", "dist/main.js"]
+    environment:
+      <<: *users-env
+      DB_USERNAME: users_app                    # cuenta de ejecución: sin DDL
+      DB_SYNCHRONIZE: "false"
+      TLS_CERT_FILE: /etc/secureshop/tls/server.crt
+      TLS_KEY_FILE: /etc/secureshop/tls/server.key
+    volumes:
+      - *load-secrets
+      - secrets_user_service:/run/secureshop/secrets:ro
+      - tls_ca:/etc/secureshop/ca:ro
+      - tls_user_service:/etc/secureshop/tls:ro
+    depends_on:
+      db-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('https://user-service:3001/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks: [apps, users-data]
+
+  # ------------------------------------------------------ Product Service
+  product-service:
+    <<: *hardening
+    build: ./product-service
+    image: secureshop/product-service:local
+    command: ["sh", "/opt/secureshop/load-secrets.sh",
+              "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000",
+              "--ssl-certfile", "/etc/secureshop/tls/server.crt",
+              "--ssl-keyfile", "/etc/secureshop/tls/server.key",
+              "--proxy-headers", "--forwarded-allow-ips", "*", "--no-access-log"]
+    environment:
+      <<: *products-env
+      DB_USER: products_app                     # cuenta de ejecución: sin DDL
+      ENABLE_SEED: "false"
+    volumes:
+      - *load-secrets
+      - secrets_product_service:/run/secureshop/secrets:ro
+      - tls_ca:/etc/secureshop/ca:ro
+      - tls_product_service:/etc/secureshop/tls:ro
+    depends_on:
+      db-migrate:
+        condition: service_completed_successfully
+      user-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import ssl,sys,urllib.request as u; c=ssl.create_default_context(cafile='/etc/secureshop/ca/ca.crt'); sys.exit(0 if u.urlopen('https://product-service:8000/health', timeout=2, context=c).status == 200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks: [apps, products-data]
+
+  # -------------------------------------------------------- Order Service
+  order-service:
+    <<: *hardening
+    build: ./order-service
+    image: secureshop/order-service:local
+    command: ["sh", "/opt/secureshop/load-secrets.sh",
+              "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000",
+              "--ssl-certfile", "/etc/secureshop/tls/server.crt",
+              "--ssl-keyfile", "/etc/secureshop/tls/server.key",
+              "--no-server-header", "--no-access-log"]
+    environment:
+      ORDERS_DB_HOST: orders-db
+      ORDERS_DB_NAME: order_db
+      ORDERS_DB_USER: orders_app
+      USER_SERVICE_URL: https://user-service:3001
+      PRODUCT_SERVICE_URL: https://product-service:8000
+      TLS_CA_FILE: /etc/secureshop/ca/ca.crt
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      - *load-secrets
+      - secrets_order_service:/run/secureshop/secrets:ro
+      - tls_ca:/etc/secureshop/ca:ro
+      - tls_order_service:/etc/secureshop/tls:ro
+    depends_on:
+      orders-db:
+        condition: service_healthy
+      user-service:
+        condition: service_healthy
+      product-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import ssl,sys,urllib.request as u; c=ssl.create_default_context(cafile='/etc/secureshop/ca/ca.crt'); sys.exit(0 if u.urlopen('https://order-service:8000/health', timeout=2, context=c).status == 200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks: [apps, orders-data]   # SIN acceso a users-data ni products-data
+
+  # ---------------------------------------------------------- API Gateway
+  gateway:
+    <<: *hardening
+    build: ./gateway
+    image: secureshop/gateway:local
+    ports:
+      - "${GATEWAY_HTTPS_PORT:-8443}:8443"
+      - "${GATEWAY_HTTP_PORT:-8080}:8080"
+    volumes:
+      - tls_gateway:/etc/secureshop/tls:ro
+      - tls_ca:/etc/secureshop/ca:ro
+    depends_on:
+      user-service:
+        condition: service_healthy
+      product-service:
+        condition: service_healthy
+      order-service:
+        condition: service_healthy
+    networks: [edge, apps]
+
+  # ---------------------------------------------------------------------------
+  # HERRAMIENTA DE PRUEBAS (opcional, NO forma parte de la aplicación).
+  # Solo se ejecuta con:  docker compose --profile pruebas run --rm pruebas
+  # Permite correr las pruebas sin instalar Python. Usa el socket de Docker
+  # para `docker compose exec/logs/stop`; por eso es solo para la demostración.
+  # ---------------------------------------------------------------------------
+  pruebas:
+    profiles: ["pruebas"]
+    build: ./infra/pruebas
+    image: secureshop/pruebas:local
+    working_dir: /proyecto
+    command: ["python3", "scripts/pruebas_e2e.py"]
+    environment:
+      SECURESHOP_URL: https://gateway:8443
+    volumes:
+      - .:/proyecto
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks: [edge]
+
+volumes:
+  users_db_data:
+  products_db_data:
+  orders_db_data:
+  # Secretos: el maestro solo lo monta security-init; cada componente monta solo los suyos
+  secrets_master:
+  secrets_users_db:
+  secrets_users_seed:
+  secrets_user_service:
+  secrets_products_db:
+  secrets_products_init:
+  secrets_product_service:
+  secrets_orders_db:
+  secrets_order_service:
+  secrets_db_migrate:
+  # PKI: la clave de la CA solo la monta security-init; cada componente monta solo su par
+  tls_issuer:
+  tls_ca:
+  tls_gateway:
+  tls_user_service:
+  tls_product_service:
+  tls_order_service:
+  tls_users_db:
+  tls_products_db:
+  tls_orders_db:
+
+networks:
+  edge:
+  apps:
+    internal: true
+  users-data:
+    internal: true
+  products-data:
+    internal: true
+  orders-data:
+    internal: true

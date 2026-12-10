@@ -1,0 +1,17 @@
+# Generados en local
+.secureshop-ca.crt
+__pycache__/
+*.pyc
+node_modules/
+dist/
+# Respaldos de BD nunca al repositorio (STRIDE I6)
+*.dump
+*.backup
+*.sql.gz
+
+# Configuración local opcional (puertos)
+.env
+
+# Archivos de Office abiertos y documentos que no son de este proyecto
+~$*
+docs/SecureShop_Matriz_STRIDE_VFinal.docx
